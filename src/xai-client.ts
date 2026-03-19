@@ -455,10 +455,19 @@ export class XAIClient {
 
     const response = await this.createResponse(responsesRequest);
 
-    // Extract content from response
+    // Extract content from response.
+    // The xAI Responses API returns output[].content as an array of content
+    // objects ({ type: "output_text", text: "..." }) rather than a plain string.
+    // flatMap handles both formats for forward/backward compatibility.
     const content =
       response.output
-        ?.map((o) => (typeof o.content === "string" ? o.content : ""))
+        ?.flatMap((o) =>
+          Array.isArray(o.content)
+            ? (o.content as { type: string; text?: string }[])
+                .filter((c) => c.type === "output_text")
+                .map((c) => c.text ?? "")
+            : [typeof o.content === "string" ? o.content : ""]
+        )
         .join("\n") || "No results found";
 
     return {
