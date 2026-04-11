@@ -367,8 +367,25 @@ describe("XAIClient", () => {
     it("should send responses API request with tools", async () => {
       const mockResponse = {
         id: "resp-123",
-        output: [{ role: "assistant", content: "Search results..." }],
-        citations: [{ url: "https://example.com", title: "Example" }],
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: "Search results...",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    url: "https://example.com",
+                    title: "Example",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
       };
 
       mockFetch.mockResolvedValueOnce({
@@ -397,7 +414,13 @@ describe("XAIClient", () => {
     it("should fetch stored response by ID", async () => {
       const mockResponse = {
         id: "resp-123",
-        output: [{ role: "assistant", content: "Previous response" }],
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Previous response" }],
+          },
+        ],
       };
 
       mockFetch.mockResolvedValueOnce({
@@ -435,13 +458,44 @@ describe("XAIClient", () => {
   });
 
   describe("liveSearch", () => {
-    it("should perform web search", async () => {
+    it("should perform web search and extract text + citations from output_text parts", async () => {
+      // Real xAI Responses API shape: output[] is a union of message and
+      // reasoning items; message.content[] is an array of parts; citations
+      // live inside output_text.annotations, not at the top level.
       const mockResponse = {
         id: "resp-123",
-        output: [{ role: "assistant", content: "Found results about silver prices..." }],
-        citations: [
-          { url: "https://kitco.com", title: "Kitco" },
-          { url: "https://reuters.com", title: "Reuters" },
+        output: [
+          {
+            type: "reasoning",
+            id: "rs_1",
+            summary: [],
+          },
+          {
+            type: "message",
+            id: "msg_1",
+            status: "completed",
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: "Found results about silver prices...",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    url: "https://kitco.com",
+                    title: "Kitco",
+                    start_index: 0,
+                    end_index: 10,
+                  },
+                  {
+                    type: "url_citation",
+                    url: "https://reuters.com",
+                    title: "Reuters",
+                  },
+                ],
+              },
+            ],
+          },
         ],
         server_side_tool_usage: { web_search_calls: 2 },
       };
@@ -461,14 +515,35 @@ describe("XAIClient", () => {
       expect(callBody.tools).toContainEqual({ type: "web_search" });
       expect(callBody.model).toBe("grok-4-0709");
       expect(result.content).toContain("silver prices");
-      expect(result.citations).toHaveLength(2);
+      expect(result.citations).toEqual([
+        { url: "https://kitco.com", title: "Kitco" },
+        { url: "https://reuters.com", title: "Reuters" },
+      ]);
+      expect(result.tool_usage?.web_search_calls).toBe(2);
     });
 
     it("should perform X search with filters", async () => {
       const mockResponse = {
         id: "resp-123",
-        output: [{ role: "assistant", content: "Found tweets about silver..." }],
-        citations: [{ url: "https://x.com/user/123", title: "Tweet" }],
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: "Found tweets about silver...",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    url: "https://x.com/user/123",
+                    title: "Tweet",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
         server_side_tool_usage: { x_search_calls: 1 },
       };
 
@@ -499,13 +574,27 @@ describe("XAIClient", () => {
         })
       );
       expect(result.tool_usage?.x_search_calls).toBe(1);
+      expect(result.citations).toEqual([
+        { url: "https://x.com/user/123", title: "Tweet" },
+      ]);
     });
 
     it("should perform combined web and X search", async () => {
       const mockResponse = {
         id: "resp-123",
-        output: [{ role: "assistant", content: "Combined results..." }],
-        citations: [],
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: "Combined results...",
+                annotations: [],
+              },
+            ],
+          },
+        ],
         server_side_tool_usage: { web_search_calls: 1, x_search_calls: 1 },
       };
 
@@ -514,7 +603,7 @@ describe("XAIClient", () => {
         json: () => Promise.resolve(mockResponse),
       });
 
-      await client.liveSearch({
+      const result = await client.liveSearch({
         query: "test query",
         sources: ["web", "x"],
       });
@@ -523,6 +612,104 @@ describe("XAIClient", () => {
       expect(callBody.tools).toHaveLength(2);
       expect(callBody.tools.map((t: any) => t.type)).toContain("web_search");
       expect(callBody.tools.map((t: any) => t.type)).toContain("x_search");
+      expect(result.content).toBe("Combined results...");
+      expect(result.citations).toEqual([]);
+    });
+
+    it("should concatenate text from multiple output_text parts and dedupe citations", async () => {
+      const mockResponse = {
+        id: "resp-multi",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [
+              {
+                type: "output_text",
+                text: "First chunk.",
+                annotations: [
+                  { type: "url_citation", url: "https://a.example", title: "A" },
+                ],
+              },
+              {
+                type: "output_text",
+                text: "Second chunk.",
+                annotations: [
+                  // Duplicate URL — should be deduped.
+                  { type: "url_citation", url: "https://a.example", title: "A" },
+                  { type: "url_citation", url: "https://b.example", title: "B" },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(mockResponse),
+      });
+
+      const result = await client.liveSearch({
+        query: "anything",
+        sources: ["web"],
+      });
+
+      expect(result.content).toBe("First chunk.\nSecond chunk.");
+      expect(result.citations).toEqual([
+        { url: "https://a.example", title: "A" },
+        { url: "https://b.example", title: "B" },
+      ]);
+    });
+
+    it("should return 'No results found' when the response has no message items", async () => {
+      // Reasoning-only output (e.g. model bailed out) should not crash and
+      // should surface a clear message rather than a blank string.
+      const mockResponse = {
+        id: "resp-empty",
+        output: [{ type: "reasoning", id: "rs_1", summary: [] }],
+      };
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(mockResponse),
+      });
+
+      const result = await client.liveSearch({
+        query: "anything",
+        sources: ["web"],
+      });
+
+      expect(result.content).toBe("No results found");
+      expect(result.citations).toEqual([]);
+    });
+
+    it("should tolerate a legacy string content shape", async () => {
+      // Defensive: if the API (or a cached mock) ever returns content as a
+      // plain string, we still surface it rather than dropping it.
+      const mockResponse = {
+        id: "resp-legacy",
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: "Legacy string content",
+          },
+        ],
+      };
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(mockResponse),
+      });
+
+      const result = await client.liveSearch({
+        query: "anything",
+        sources: ["web"],
+      });
+
+      expect(result.content).toBe("Legacy string content");
+      expect(result.citations).toEqual([]);
     });
   });
 

@@ -103,14 +103,41 @@ export interface Citation {
   title?: string;
 }
 
+// Annotation attached to an output_text content part. The Responses API uses
+// this to carry inline web/X citations produced by server-side search tools.
+export interface UrlCitationAnnotation {
+  type: "url_citation";
+  url: string;
+  title?: string;
+  start_index?: number;
+  end_index?: number;
+}
+
+export type ResponseAnnotation = UrlCitationAnnotation;
+
+// One content part inside a message item. For live search the part we care
+// about is `output_text`, which carries the text and its annotations.
+export interface ResponseMessageContentPart {
+  type: "output_text" | string;
+  text?: string;
+  annotations?: ResponseAnnotation[];
+}
+
+// A single entry in ResponsesResponse.output. The real API returns a
+// discriminated union (message, reasoning, ...); we keep it loose so unknown
+// item types don't break parsing.
+export interface ResponseOutputItem {
+  type?: "message" | "reasoning" | string;
+  id?: string;
+  role?: string;
+  status?: string;
+  content?: ResponseMessageContentPart[] | string;
+  summary?: unknown;
+}
+
 export interface ResponsesResponse {
   id: string;
-  output: {
-    role: string;
-    content: string;
-  }[];
-  citations?: Citation[];
-  inline_citations?: string;
+  output: ResponseOutputItem[];
   usage?: {
     input_tokens: number;
     output_tokens: number;
@@ -455,15 +482,50 @@ export class XAIClient {
 
     const response = await this.createResponse(responsesRequest);
 
-    // Extract content from response
-    const content =
-      response.output
-        ?.map((o) => (typeof o.content === "string" ? o.content : ""))
-        .join("\n") || "No results found";
+    // Extract text and citations from the response. The xAI Responses API
+    // returns output[] as a discriminated union — message items carry a
+    // content[] array of parts where `output_text` parts hold the text and
+    // their `annotations` carry `url_citation` entries. The older code here
+    // assumed `content` was a string, which silently resolved every result to
+    // "" and dropped citations entirely.
+    const textParts: string[] = [];
+    const citationsByUrl = new Map<string, Citation>();
+
+    for (const item of response.output ?? []) {
+      // Skip reasoning/tool items; only message items carry user-facing text.
+      if (item.type && item.type !== "message") continue;
+
+      const itemContent = item.content;
+
+      // Tolerate a plain-string content shape in case the API ever returns one
+      // (or an old mock does).
+      if (typeof itemContent === "string") {
+        if (itemContent) textParts.push(itemContent);
+        continue;
+      }
+      if (!Array.isArray(itemContent)) continue;
+
+      for (const part of itemContent) {
+        if (part?.type !== "output_text") continue;
+        if (typeof part.text === "string" && part.text) {
+          textParts.push(part.text);
+        }
+        for (const ann of part.annotations ?? []) {
+          if (ann?.type === "url_citation" && typeof ann.url === "string") {
+            if (!citationsByUrl.has(ann.url)) {
+              citationsByUrl.set(ann.url, { url: ann.url, title: ann.title });
+            }
+          }
+        }
+      }
+    }
+
+    const content = textParts.length > 0 ? textParts.join("\n") : "No results found";
+    const citations = Array.from(citationsByUrl.values());
 
     return {
       content,
-      citations: response.citations,
+      citations,
       tool_usage: response.server_side_tool_usage,
     };
   }
