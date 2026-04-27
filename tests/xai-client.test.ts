@@ -501,6 +501,62 @@ describe("XAIClient", () => {
       expect(result.tool_usage?.x_search_calls).toBe(1);
     });
 
+    it("should extract content from the structured output_text shape (current API)", async () => {
+      // xAI's /v1/responses returns output as a heterogeneous list: tool-call
+      // entries (no content) followed by message entries whose `content` is
+      // an array of {type, text, annotations} parts. The previous parser
+      // only handled string content and silently returned "No results found".
+      const mockResponse = {
+        id: "resp-456",
+        output: [
+          {
+            id: "ws_call_1",
+            type: "web_search_call",
+            status: "completed",
+            action: { type: "search", query: "headlines", sources: [] },
+          },
+          {
+            id: "msg_1",
+            type: "message",
+            role: "assistant",
+            status: "completed",
+            content: [
+              {
+                type: "output_text",
+                text: "Here are today's headlines...",
+                annotations: [
+                  {
+                    type: "url_citation",
+                    url: "https://example.com/news",
+                    title: "1",
+                    start_index: 0,
+                    end_index: 32,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        server_side_tool_usage: { web_search_calls: 1 },
+      };
+
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve(mockResponse),
+      });
+
+      const result = await client.liveSearch({
+        query: "today's headlines",
+        sources: ["web"],
+      });
+
+      expect(result.content).toBe("Here are today's headlines...");
+      expect(result.content).not.toBe("No results found");
+      expect(result.citations).toEqual([
+        { url: "https://example.com/news", title: "1" },
+      ]);
+    });
+
     it("should perform combined web and X search", async () => {
       const mockResponse = {
         id: "resp-123",
