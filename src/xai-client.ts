@@ -103,12 +103,31 @@ export interface Citation {
   title?: string;
 }
 
+export interface ResponsesOutputAnnotation {
+  type: string; // "url_citation" and friends
+  url?: string;
+  title?: string;
+  start_index?: number;
+  end_index?: number;
+}
+
+export interface ResponsesOutputContentPart {
+  type: string; // "output_text" etc.
+  text?: string;
+  annotations?: ResponsesOutputAnnotation[];
+}
+
+export interface ResponsesOutputItem {
+  // Tool-call entries (e.g. web_search_call) have a `type` and no role/content;
+  // message entries have role + content (string or part-array).
+  type?: string;
+  role?: string;
+  content?: string | ResponsesOutputContentPart[];
+}
+
 export interface ResponsesResponse {
   id: string;
-  output: {
-    role: string;
-    content: string;
-  }[];
+  output: ResponsesOutputItem[];
   citations?: Citation[];
   inline_citations?: string;
   usage?: {
@@ -455,15 +474,53 @@ export class XAIClient {
 
     const response = await this.createResponse(responsesRequest);
 
-    // Extract content from response
+    // Extract content from response.
+    //
+    // xAI's /v1/responses returns output[*].content as either:
+    //   - a string (older shape), or
+    //   - an array of {type, text, annotations?} parts (current shape).
+    //
+    // Tool-call entries (e.g. web_search_call) appear in the same array but
+    // have no `content`. The previous implementation only handled the string
+    // case, which silently dropped every real response and returned the
+    // fallback "No results found" string regardless of what the API replied.
     const content =
       response.output
-        ?.map((o) => (typeof o.content === "string" ? o.content : ""))
+        ?.map((o) => {
+          if (typeof o.content === "string") return o.content;
+          if (Array.isArray(o.content)) {
+            return o.content
+              .map((part) =>
+                typeof part === "string" ? part : part?.text ?? ""
+              )
+              .join("");
+          }
+          return "";
+        })
+        .filter((s) => s)
         .join("\n") || "No results found";
+
+    // Citations are carried as url_citation annotations on individual content
+    // parts. Fall back to these when the top-level response.citations is absent
+    // (which is the common case as of late 2026).
+    const annotationCitations: Citation[] = (response.output ?? [])
+      .flatMap((o) => (Array.isArray(o.content) ? o.content : []))
+      .flatMap((part) =>
+        part && typeof part === "object" && Array.isArray(part.annotations)
+          ? part.annotations
+          : []
+      )
+      .filter(
+        (a): a is ResponsesOutputAnnotation =>
+          a?.type === "url_citation" && typeof a?.url === "string"
+      )
+      .map((a) => ({ url: a.url as string, title: a.title }));
 
     return {
       content,
-      citations: response.citations,
+      citations:
+        response.citations ??
+        (annotationCitations.length ? annotationCitations : undefined),
       tool_usage: response.server_side_tool_usage,
     };
   }
